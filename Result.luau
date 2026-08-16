@@ -1,74 +1,102 @@
 --!strict
 
-export type ResultStatus =
-	"Success"
-| "Failure"
-
 export type SuccessfulResult<ReturnedValueTypes...> = {
-	read Status : "Success",
-	read GetReturnedValues : () -> ReturnedValueTypes...,
+	read Succeeded : true,
+	read ReturnedValueCount : number,
+
+	read GetReturnedValues : (
+		SuccessfulOperationResult : SuccessfulResult<ReturnedValueTypes...>
+	) -> ReturnedValueTypes...,
 }
 
 export type FailedResult<ErrorValueType = unknown> = {
-	read Status : "Failure",
+	read Succeeded : false,
 
 	read ErrorValue : ErrorValueType,
 	read ErrorMessage : string,
-	read ErrorTraceback : string,
+	read ErrorTraceback : string?,
 }
 
 export type ResultWithError<
 	ErrorValueType,
 	ReturnedValueTypes...
-	> =
+> =
 	SuccessfulResult<ReturnedValueTypes...>
-| FailedResult<ErrorValueType>
+	| FailedResult<ErrorValueType>
 
 export type Result<ReturnedValueTypes...> =
 	ResultWithError<
-	unknown,
-	ReturnedValueTypes...
+		unknown,
+		ReturnedValueTypes...
 	>
 
-type MutablePackedValues = {
-	ValueCount : number,
+type SuccessfulResultStorage = {
+	Succeeded : true,
+	ReturnedValueCount : number,
+
 	[number] : unknown,
 }
 
-type PackedValues = {
-	read ValueCount : number,
-	read [number] : unknown,
+type MutableFailedResultStorage = {
+	Succeeded : false,
+
+	ErrorValue : unknown,
+	ErrorMessage : string,
+	ErrorTraceback : string?,
 }
 
-const function PackValues(
-	... : unknown
-) : PackedValues
-	const PackedValueCollection : MutablePackedValues = {
-		ValueCount = select("#", ...),
-		...
-	}
+const function GetReturnedValuesFromSuccessfulResult(
+	SuccessfulOperationResult : SuccessfulResultStorage
+) : ...unknown
+	const ReturnedValueCount =
+		SuccessfulOperationResult.ReturnedValueCount
 
-	return PackedValueCollection
-end
+	if ReturnedValueCount == 0 then
+		return
+	end
 
-const function UnpackReturnedValues<ReturnedValueTypes...>(
-	PackedValueCollection : PackedValues,
-	FirstReturnedValueIndex : number
-) : ReturnedValueTypes...
-	-- xpcall and pcall erase the callback's returned type pack.
-	-- Keep the unavoidable unsafe bridge isolated here.
-	return (table.unpack :: any)(
-		PackedValueCollection,
-		FirstReturnedValueIndex,
-		PackedValueCollection.ValueCount
+	if ReturnedValueCount == 1 then
+		return rawget(
+			SuccessfulOperationResult,
+			1
+		)
+	end
+
+	return table.unpack(
+		SuccessfulOperationResult,
+		1,
+		ReturnedValueCount
 	)
 end
+
+const SuccessfulResultMethods = table.freeze({
+	GetReturnedValues =
+		GetReturnedValuesFromSuccessfulResult,
+})
+
+const SuccessfulResultMetatable = table.freeze({
+	__index = SuccessfulResultMethods,
+})
 
 const function GetSafeStringRepresentation(
 	Value : unknown
 ) : string
+	const ValueType = type(Value)
+
+	if
+		ValueType == "nil"
+		or ValueType == "boolean"
+		or ValueType == "number"
+		or ValueType == "string"
+	then
+		return tostring(Value)
+	end
+
 	const StringConversionSucceeded, StringRepresentation =
-		pcall(tostring, Value)
+		pcall(
+			tostring,
+			Value
+		)
 
 	if
 		StringConversionSucceeded
@@ -77,68 +105,47 @@ const function GetSafeStringRepresentation(
 		return StringRepresentation
 	end
 
-	return `<Unprintable {typeof(Value)} Value>`
-end
-
-const function NormalizeTraceback(
-	ErrorTraceback : string
-) : string
-	if string.sub(ErrorTraceback, 1, 1) == "\n" then
-		return string.sub(
-			ErrorTraceback,
-			2
-		)
-	end
-
-	return ErrorTraceback
-end
-
-const function CreateSuccessfulResult<ReturnedValueTypes...>(
-	PackedValueCollection : PackedValues,
-	FirstReturnedValueIndex : number
-) : SuccessfulResult<ReturnedValueTypes...>
-	const function GetReturnedValues() : ReturnedValueTypes...
-		return UnpackReturnedValues<<ReturnedValueTypes...>>(
-			PackedValueCollection,
-			FirstReturnedValueIndex
-		)
-	end
-
-	const OperationResult : SuccessfulResult<ReturnedValueTypes...> = {
-		Status = "Success",
-		GetReturnedValues = GetReturnedValues,
-	}
-
-	table.freeze(OperationResult)
-
-	return OperationResult
+	return
+		"<Unprintable "
+		.. typeof(Value)
+		.. " Value>"
 end
 
 const function CreateFailedResult<ErrorValueType>(
 	ErrorValue : ErrorValueType,
 	ErrorMessage : string,
-	ErrorTraceback : string
+	ErrorTraceback : string?
 ) : FailedResult<ErrorValueType>
-	const OperationResult : FailedResult<ErrorValueType> = {
-		Status = "Failure",
+	return {
+		Succeeded = false,
 
 		ErrorValue = ErrorValue,
 		ErrorMessage = ErrorMessage,
 		ErrorTraceback = ErrorTraceback,
 	}
-
-	table.freeze(OperationResult)
-
-	return OperationResult
 end
 
 const function Success<ReturnedValueTypes...>(
 	... : ReturnedValueTypes...
 ) : SuccessfulResult<ReturnedValueTypes...>
-	return CreateSuccessfulResult<<ReturnedValueTypes...>>(
-		PackValues(...),
-		1
-	)
+	const ReturnedValueCount : number =
+		select("#", ...)
+
+	const SuccessfulOperationResultStorage : SuccessfulResultStorage = {
+		Succeeded = true,
+		ReturnedValueCount = ReturnedValueCount,
+
+		...
+	}
+
+	const SuccessfulOperationResult =
+		setmetatable(
+			SuccessfulOperationResultStorage,
+			SuccessfulResultMetatable
+		)
+
+	return (SuccessfulOperationResult :: unknown)
+		:: SuccessfulResult<ReturnedValueTypes...>
 end
 
 const function Failure<ErrorValueType>(
@@ -146,19 +153,32 @@ const function Failure<ErrorValueType>(
 	ErrorMessage : string?
 ) : FailedResult<ErrorValueType>
 	const ResolvedErrorMessage =
-		if ErrorMessage ~= nil then
 		ErrorMessage
-		else
-		GetSafeStringRepresentation(
+		or GetSafeStringRepresentation(
+			ErrorValue
+		)
+
+	return CreateFailedResult(
+		ErrorValue,
+		ResolvedErrorMessage,
+		nil
+	)
+end
+
+const function FailureWithTraceback<ErrorValueType>(
+	ErrorValue : ErrorValueType,
+	ErrorMessage : string?
+) : FailedResult<ErrorValueType>
+	const ResolvedErrorMessage =
+		ErrorMessage
+		or GetSafeStringRepresentation(
 			ErrorValue
 		)
 
 	const ErrorTraceback =
-		NormalizeTraceback(
-			debug.traceback(
-				"",
-				2
-			)
+		debug.traceback(
+			nil,
+			2
 		)
 
 	return CreateFailedResult(
@@ -170,115 +190,198 @@ end
 
 const function CaptureProtectedFailure(
 	ErrorValue : unknown
-) : FailedResult<unknown>
-	const ErrorMessage =
-		if type(ErrorValue) == "string" then
-		ErrorValue
-		else
-		`<{typeof(ErrorValue)} Error>`
+) : MutableFailedResultStorage
+	return {
+		Succeeded = false,
 
-	const ErrorTraceback =
-		NormalizeTraceback(
-			debug.traceback(
-				"",
-				2
+		ErrorValue = ErrorValue,
+		ErrorMessage = "",
+
+		ErrorTraceback = debug.traceback(
+			nil,
+			2
+		),
+	}
+end
+
+const function CreateResultFromProtectedCall<ReturnedValueTypes...>(
+	FailureWasCaptured : boolean,
+	ProtectedCallSucceeded : boolean,
+	... : unknown
+) : Result<ReturnedValueTypes...>
+	if ProtectedCallSucceeded then
+		const ReturnedValueCount : number =
+			select("#", ...)
+
+		const SuccessfulOperationResultStorage : SuccessfulResultStorage = {
+			Succeeded = true,
+			ReturnedValueCount = ReturnedValueCount,
+
+			...
+		}
+
+		const SuccessfulOperationResult =
+			setmetatable(
+				SuccessfulOperationResultStorage,
+				SuccessfulResultMetatable
 			)
-		)
+
+		return (SuccessfulOperationResult :: unknown)
+			:: SuccessfulResult<ReturnedValueTypes...>
+	end
+
+	const ProtectedFailureValue : unknown = ...
+
+	if FailureWasCaptured then
+		const CapturedFailure =
+			ProtectedFailureValue
+				:: MutableFailedResultStorage
+
+		CapturedFailure.ErrorMessage =
+			GetSafeStringRepresentation(
+				CapturedFailure.ErrorValue
+			)
+
+		return (CapturedFailure :: unknown)
+			:: FailedResult<unknown>
+	end
 
 	return CreateFailedResult(
-		ErrorValue,
-		ErrorMessage,
-		ErrorTraceback
+		ProtectedFailureValue,
+		GetSafeStringRepresentation(
+			ProtectedFailureValue
+		),
+		nil
 	)
 end
 
 const function Try<
 	ArgumentTypes...,
 	ReturnedValueTypes...
-	>(
-		CallbackFunction : (
-			ArgumentTypes...
-		) -> ReturnedValueTypes...,
+>(
+	CallbackFunction : (
+		ArgumentTypes...
+	) -> ReturnedValueTypes...,
 
-		... : ArgumentTypes...
-	) : Result<ReturnedValueTypes...>
-	const PackedProtectedCallValues =
-		PackValues(
-			xpcall(
-				CallbackFunction,
-				CaptureProtectedFailure,
-				...
-			)
+	... : ArgumentTypes...
+) : Result<ReturnedValueTypes...>
+	return CreateResultFromProtectedCall<<ReturnedValueTypes...>>(
+		false,
+		pcall(
+			CallbackFunction,
+			...
 		)
+	)
+end
 
-	const ProtectedCallSucceeded =
-		PackedProtectedCallValues[1]
+const function TryWithTraceback<
+	ArgumentTypes...,
+	ReturnedValueTypes...
+>(
+	CallbackFunction : (
+		ArgumentTypes...
+	) -> ReturnedValueTypes...,
 
-	if ProtectedCallSucceeded == true then
-		return CreateSuccessfulResult<<ReturnedValueTypes...>>(
-			PackedProtectedCallValues,
-			2
+	... : ArgumentTypes...
+) : Result<ReturnedValueTypes...>
+	return CreateResultFromProtectedCall<<ReturnedValueTypes...>>(
+		true,
+		xpcall(
+			CallbackFunction,
+			CaptureProtectedFailure,
+			...
 		)
+	)
+end
+
+const function Freeze<
+	ErrorValueType,
+	ReturnedValueTypes...
+>(
+	OperationResult : ResultWithError<
+		ErrorValueType,
+		ReturnedValueTypes...
+	>
+) : ResultWithError<
+	ErrorValueType,
+	ReturnedValueTypes...
+>
+	if not table.isfrozen(OperationResult) then
+		table.freeze(OperationResult)
 	end
 
-	const ProtectedFailure =
-		PackedProtectedCallValues[2]
-
-	return ProtectedFailure
-	:: FailedResult<unknown>
+	return OperationResult
 end
 
 const function Unwrap<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>
-	) : ReturnedValueTypes...
-	if OperationResult.Status == "Success" then
+	>
+) : ReturnedValueTypes...
+	if OperationResult.Succeeded then
 		const SuccessfulOperationResult =
 			OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+				:: SuccessfulResult<ReturnedValueTypes...>
 
-		return SuccessfulOperationResult.GetReturnedValues()
+		return SuccessfulOperationResult:GetReturnedValues()
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<ErrorValueType>
+			:: FailedResult<ErrorValueType>
 
 	error(
-		FailedOperationResult.ErrorValue
+		FailedOperationResult.ErrorValue,
+		0
 	)
 end
 
 const function Expect<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		ExpectationMessage : string
-	) : ReturnedValueTypes...
-	if OperationResult.Status == "Success" then
+	ExpectationMessage : string
+) : ReturnedValueTypes...
+	if OperationResult.Succeeded then
 		const SuccessfulOperationResult =
 			OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+				:: SuccessfulResult<ReturnedValueTypes...>
 
-		return SuccessfulOperationResult.GetReturnedValues()
+		return SuccessfulOperationResult:GetReturnedValues()
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<ErrorValueType>
+			:: FailedResult<ErrorValueType>
+
+	const ExpectationFailureMessage =
+		ExpectationMessage
+		.. ": "
+		.. FailedOperationResult.ErrorMessage
+
+	const ErrorTraceback =
+		FailedOperationResult.ErrorTraceback
+
+	if ErrorTraceback ~= nil then
+		error(
+			ExpectationFailureMessage
+				.. "\n"
+				.. ErrorTraceback,
+			2
+		)
+	end
 
 	error(
-		`{ExpectationMessage}: {FailedOperationResult.ErrorMessage}\n{FailedOperationResult.ErrorTraceback}`,
+		ExpectationFailureMessage,
 		2
 	)
 end
@@ -286,29 +389,29 @@ end
 const function GetReturnedValuesOrElse<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		FallbackFunction : (
-			ErrorValue : ErrorValueType,
-			ErrorMessage : string,
-			ErrorTraceback : string
-		) -> ReturnedValueTypes...
-	) : ReturnedValueTypes...
-	if OperationResult.Status == "Success" then
+	FallbackFunction : (
+		ErrorValue : ErrorValueType,
+		ErrorMessage : string,
+		ErrorTraceback : string?
+	) -> ReturnedValueTypes...
+) : ReturnedValueTypes...
+	if OperationResult.Succeeded then
 		const SuccessfulOperationResult =
 			OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+				:: SuccessfulResult<ReturnedValueTypes...>
 
-		return SuccessfulOperationResult.GetReturnedValues()
+		return SuccessfulOperationResult:GetReturnedValues()
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<ErrorValueType>
+			:: FailedResult<ErrorValueType>
 
 	return FallbackFunction(
 		FailedOperationResult.ErrorValue,
@@ -321,70 +424,65 @@ const function Flatten<
 	OuterErrorValueType,
 	InnerErrorValueType,
 	ReturnedValueTypes...
-	>(
-		NestedOperationResult : ResultWithError<
+>(
+	NestedOperationResult : ResultWithError<
 		OuterErrorValueType,
+
 		ResultWithError<
-		InnerErrorValueType,
-		ReturnedValueTypes...
+			InnerErrorValueType,
+			ReturnedValueTypes...
 		>
-		>
-	) : ResultWithError<
+	>
+) : ResultWithError<
 	OuterErrorValueType | InnerErrorValueType,
 	ReturnedValueTypes...
-	>
-	if NestedOperationResult.Status == "Failure" then
-		const FailedNestedOperationResult =
-			NestedOperationResult
-		:: FailedResult<OuterErrorValueType>
-
-		return FailedNestedOperationResult
+>
+	if not NestedOperationResult.Succeeded then
+		return NestedOperationResult
+			:: FailedResult<OuterErrorValueType>
 	end
 
 	const SuccessfulNestedOperationResult =
 		NestedOperationResult
-	:: SuccessfulResult<
-		ResultWithError<
-		InnerErrorValueType,
-		ReturnedValueTypes...
-		>
-		>
+			:: SuccessfulResult<
+				ResultWithError<
+					InnerErrorValueType,
+					ReturnedValueTypes...
+				>
+			>
 
-	return SuccessfulNestedOperationResult.GetReturnedValues()
+	return SuccessfulNestedOperationResult:GetReturnedValues()
 end
 
 const function TransformReturnedValues<
 	ErrorValueType,
 	OriginalReturnedValueTypes...,
 	TransformedReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		OriginalReturnedValueTypes...
-		>,
+	>,
 
-		TransformationFunction : (
-			OriginalReturnedValueTypes...
-		) -> TransformedReturnedValueTypes...
-	) : ResultWithError<
+	TransformationFunction : (
+		OriginalReturnedValueTypes...
+	) -> TransformedReturnedValueTypes...
+) : ResultWithError<
 	ErrorValueType,
 	TransformedReturnedValueTypes...
-	>
-	if OperationResult.Status == "Failure" then
-		const FailedOperationResult =
-			OperationResult
-		:: FailedResult<ErrorValueType>
-
-		return FailedOperationResult
+>
+	if not OperationResult.Succeeded then
+		return OperationResult
+			:: FailedResult<ErrorValueType>
 	end
 
 	const SuccessfulOperationResult =
 		OperationResult
-	:: SuccessfulResult<OriginalReturnedValueTypes...>
+			:: SuccessfulResult<OriginalReturnedValueTypes...>
 
 	return Success(
 		TransformationFunction(
-			SuccessfulOperationResult.GetReturnedValues()
+			SuccessfulOperationResult:GetReturnedValues()
 		)
 	)
 end
@@ -394,62 +492,59 @@ const function ContinueWith<
 	ContinuedErrorValueType,
 	OriginalReturnedValueTypes...,
 	ContinuedReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		OriginalErrorValueType,
 		OriginalReturnedValueTypes...
-		>,
+	>,
 
-		ContinuationFunction : (
-			OriginalReturnedValueTypes...
-		) -> ResultWithError<
+	ContinuationFunction : (
+		OriginalReturnedValueTypes...
+	) -> ResultWithError<
 		ContinuedErrorValueType,
 		ContinuedReturnedValueTypes...
-		>
-	) : ResultWithError<
+	>
+) : ResultWithError<
 	OriginalErrorValueType | ContinuedErrorValueType,
 	ContinuedReturnedValueTypes...
-	>
-	if OperationResult.Status == "Failure" then
-		const FailedOperationResult =
-			OperationResult
-		:: FailedResult<OriginalErrorValueType>
-
-		return FailedOperationResult
+>
+	if not OperationResult.Succeeded then
+		return OperationResult
+			:: FailedResult<OriginalErrorValueType>
 	end
 
 	const SuccessfulOperationResult =
 		OperationResult
-	:: SuccessfulResult<OriginalReturnedValueTypes...>
+			:: SuccessfulResult<OriginalReturnedValueTypes...>
 
 	return ContinuationFunction(
-		SuccessfulOperationResult.GetReturnedValues()
+		SuccessfulOperationResult:GetReturnedValues()
 	)
 end
 
 const function Recover<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		RecoveryFunction : (
-			ErrorValue : ErrorValueType,
-			ErrorMessage : string,
-			ErrorTraceback : string
-		) -> ReturnedValueTypes...
-	) : SuccessfulResult<ReturnedValueTypes...>
-	if OperationResult.Status == "Success" then
+	RecoveryFunction : (
+		ErrorValue : ErrorValueType,
+		ErrorMessage : string,
+		ErrorTraceback : string?
+	) -> ReturnedValueTypes...
+) : SuccessfulResult<ReturnedValueTypes...>
+	if OperationResult.Succeeded then
 		return OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+			:: SuccessfulResult<ReturnedValueTypes...>
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<ErrorValueType>
+			:: FailedResult<ErrorValueType>
 
 	return Success(
 		RecoveryFunction(
@@ -464,32 +559,32 @@ const function RecoverWith<
 	OriginalErrorValueType,
 	RecoveredErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		OriginalErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		RecoveryFunction : (
-			ErrorValue : OriginalErrorValueType,
-			ErrorMessage : string,
-			ErrorTraceback : string
-		) -> ResultWithError<
+	RecoveryFunction : (
+		ErrorValue : OriginalErrorValueType,
+		ErrorMessage : string,
+		ErrorTraceback : string?
+	) -> ResultWithError<
 		RecoveredErrorValueType,
 		ReturnedValueTypes...
-		>
-	) : ResultWithError<
+	>
+) : ResultWithError<
 	RecoveredErrorValueType,
 	ReturnedValueTypes...
-	>
-	if OperationResult.Status == "Success" then
+>
+	if OperationResult.Succeeded then
 		return OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+			:: SuccessfulResult<ReturnedValueTypes...>
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<OriginalErrorValueType>
+			:: FailedResult<OriginalErrorValueType>
 
 	return RecoveryFunction(
 		FailedOperationResult.ErrorValue,
@@ -502,32 +597,32 @@ const function TransformErrorValue<
 	OriginalErrorValueType,
 	TransformedErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		OriginalErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		ErrorValueTransformationFunction : (
-			ErrorValue : OriginalErrorValueType,
-			ErrorMessage : string,
-			ErrorTraceback : string
-		) -> TransformedErrorValueType
-	) : ResultWithError<
+	ErrorTransformationFunction : (
+		ErrorValue : OriginalErrorValueType,
+		ErrorMessage : string,
+		ErrorTraceback : string?
+	) -> TransformedErrorValueType
+) : ResultWithError<
 	TransformedErrorValueType,
 	ReturnedValueTypes...
-	>
-	if OperationResult.Status == "Success" then
+>
+	if OperationResult.Succeeded then
 		return OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+			:: SuccessfulResult<ReturnedValueTypes...>
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<OriginalErrorValueType>
+			:: FailedResult<OriginalErrorValueType>
 
 	const TransformedErrorValue =
-		ErrorValueTransformationFunction(
+		ErrorTransformationFunction(
 			FailedOperationResult.ErrorValue,
 			FailedOperationResult.ErrorMessage,
 			FailedOperationResult.ErrorTraceback
@@ -543,29 +638,33 @@ end
 const function WithErrorContext<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		ContextMessage : string
-	) : ResultWithError<
+	ContextMessage : string
+) : ResultWithError<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>
-	if OperationResult.Status == "Success" then
+>
+	if OperationResult.Succeeded then
 		return OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+			:: SuccessfulResult<ReturnedValueTypes...>
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<ErrorValueType>
+			:: FailedResult<ErrorValueType>
 
 	return CreateFailedResult(
 		FailedOperationResult.ErrorValue,
-		`{ContextMessage}: {FailedOperationResult.ErrorMessage}`,
+
+		ContextMessage
+			.. ": "
+			.. FailedOperationResult.ErrorMessage,
+
 		FailedOperationResult.ErrorTraceback
 	)
 end
@@ -573,26 +672,26 @@ end
 const function Inspect<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		InspectionFunction : (
-			ReturnedValueTypes...
-		) -> ()
-	) : ResultWithError<
+	InspectionFunction : (
+		ReturnedValueTypes...
+	) -> ()
+) : ResultWithError<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>
-	if OperationResult.Status == "Success" then
+>
+	if OperationResult.Succeeded then
 		const SuccessfulOperationResult =
 			OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+				:: SuccessfulResult<ReturnedValueTypes...>
 
 		InspectionFunction(
-			SuccessfulOperationResult.GetReturnedValues()
+			SuccessfulOperationResult:GetReturnedValues()
 		)
 	end
 
@@ -602,25 +701,25 @@ end
 const function InspectFailure<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		InspectionFunction : (
-			ErrorValue : ErrorValueType,
-			ErrorMessage : string,
-			ErrorTraceback : string
-		) -> ()
-	) : ResultWithError<
+	InspectionFunction : (
+		ErrorValue : ErrorValueType,
+		ErrorMessage : string,
+		ErrorTraceback : string?
+	) -> ()
+) : ResultWithError<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>
-	if OperationResult.Status == "Failure" then
+>
+	if not OperationResult.Succeeded then
 		const FailedOperationResult =
 			OperationResult
-		:: FailedResult<ErrorValueType>
+				:: FailedResult<ErrorValueType>
 
 		InspectionFunction(
 			FailedOperationResult.ErrorValue,
@@ -635,22 +734,22 @@ end
 const function Finally<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		FinalizationFunction : (
-			OperationResult : ResultWithError<
+	FinalizationFunction : (
+		OperationResult : ResultWithError<
 			ErrorValueType,
 			ReturnedValueTypes...
-			>
-		) -> ()
-	) : ResultWithError<
+		>
+	) -> ()
+) : ResultWithError<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>
+>
 	FinalizationFunction(
 		OperationResult
 	)
@@ -662,35 +761,35 @@ const function Match<
 	ErrorValueType,
 	ReturnedValueTypes...,
 	MatchedReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>,
+	>,
 
-		SuccessfulFunction : (
-			ReturnedValueTypes...
-		) -> MatchedReturnedValueTypes...,
+	SuccessfulFunction : (
+		ReturnedValueTypes...
+	) -> MatchedReturnedValueTypes...,
 
-		FailedFunction : (
-			ErrorValue : ErrorValueType,
-			ErrorMessage : string,
-			ErrorTraceback : string
-		) -> MatchedReturnedValueTypes...
-	) : MatchedReturnedValueTypes...
-	if OperationResult.Status == "Success" then
+	FailedFunction : (
+		ErrorValue : ErrorValueType,
+		ErrorMessage : string,
+		ErrorTraceback : string?
+	) -> MatchedReturnedValueTypes...
+) : MatchedReturnedValueTypes...
+	if OperationResult.Succeeded then
 		const SuccessfulOperationResult =
 			OperationResult
-		:: SuccessfulResult<ReturnedValueTypes...>
+				:: SuccessfulResult<ReturnedValueTypes...>
 
 		return SuccessfulFunction(
-			SuccessfulOperationResult.GetReturnedValues()
+			SuccessfulOperationResult:GetReturnedValues()
 		)
 	end
 
 	const FailedOperationResult =
 		OperationResult
-	:: FailedResult<ErrorValueType>
+			:: FailedResult<ErrorValueType>
 
 	return FailedFunction(
 		FailedOperationResult.ErrorValue,
@@ -699,81 +798,125 @@ const function Match<
 	)
 end
 
+const function GetSuccessfulStringRepresentation(
+	... : unknown
+) : string
+	const ReturnedValueCount : number =
+		select("#", ...)
+
+	if ReturnedValueCount == 0 then
+		return "Success()"
+	end
+
+	if ReturnedValueCount == 1 then
+		const FirstReturnedValue : unknown = ...
+
+		return
+			"Success("
+			.. GetSafeStringRepresentation(
+				FirstReturnedValue
+			)
+			.. ")"
+	end
+
+	if ReturnedValueCount == 2 then
+		const FirstReturnedValue, SecondReturnedValue = ...
+
+		return
+			"Success("
+			.. GetSafeStringRepresentation(
+				FirstReturnedValue
+			)
+			.. ", "
+			.. GetSafeStringRepresentation(
+				SecondReturnedValue
+			)
+			.. ")"
+	end
+
+	if ReturnedValueCount == 3 then
+		const FirstReturnedValue, SecondReturnedValue, ThirdReturnedValue = ...
+
+		return
+			"Success("
+			.. GetSafeStringRepresentation(
+				FirstReturnedValue
+			)
+			.. ", "
+			.. GetSafeStringRepresentation(
+				SecondReturnedValue
+			)
+			.. ", "
+			.. GetSafeStringRepresentation(
+				ThirdReturnedValue
+			)
+			.. ")"
+	end
+
+	const StringRepresentations : { string } =
+		table.create(
+			ReturnedValueCount,
+			""
+		)
+
+	for ReturnedValueIndex = 1, ReturnedValueCount do
+		StringRepresentations[ReturnedValueIndex] =
+			GetSafeStringRepresentation(
+				select(
+					ReturnedValueIndex,
+					...
+				)
+			)
+	end
+
+	return
+		"Success("
+		.. table.concat(
+			StringRepresentations,
+			", "
+		)
+		.. ")"
+end
+
 const function GetStringRepresentation<
 	ErrorValueType,
 	ReturnedValueTypes...
-	>(
-		OperationResult : ResultWithError<
+>(
+	OperationResult : ResultWithError<
 		ErrorValueType,
 		ReturnedValueTypes...
-		>
-	) : string
-	if OperationResult.Status == "Failure" then
+	>
+) : string
+	if not OperationResult.Succeeded then
 		const FailedOperationResult =
 			OperationResult
-		:: FailedResult<ErrorValueType>
+				:: FailedResult<ErrorValueType>
 
-		return `Failure({FailedOperationResult.ErrorMessage})`
+		return
+			"Failure("
+			.. FailedOperationResult.ErrorMessage
+			.. ")"
 	end
 
 	const SuccessfulOperationResult =
 		OperationResult
-	:: SuccessfulResult<ReturnedValueTypes...>
+			:: SuccessfulResult<ReturnedValueTypes...>
 
-	const PackedReturnedValues =
-		PackValues(
-			SuccessfulOperationResult.GetReturnedValues()
-		)
-
-	const StringRepresentations : { string } =
-		table.create(
-			PackedReturnedValues.ValueCount,
-			""
-		)
-
-	for ReturnedValueIndex = 1, PackedReturnedValues.ValueCount do
-		StringRepresentations[ReturnedValueIndex] =
-			GetSafeStringRepresentation(
-				PackedReturnedValues[
-				ReturnedValueIndex
-				]
-			)
-	end
-
-	return `Success({table.concat(StringRepresentations, ", ")})`
+	return GetSuccessfulStringRepresentation(
+		SuccessfulOperationResult:GetReturnedValues()
+	)
 end
 
-type ResultLibrary = {
-	read Success : typeof(Success),
-	read Failure : typeof(Failure),
-	read Try : typeof(Try),
-
-	read Unwrap : typeof(Unwrap),
-	read Expect : typeof(Expect),
-	read GetReturnedValuesOrElse : typeof(GetReturnedValuesOrElse),
-
-	read Flatten : typeof(Flatten),
-	read TransformReturnedValues : typeof(TransformReturnedValues),
-	read ContinueWith : typeof(ContinueWith),
-
-	read Recover : typeof(Recover),
-	read RecoverWith : typeof(RecoverWith),
-
-	read TransformErrorValue : typeof(TransformErrorValue),
-	read WithErrorContext : typeof(WithErrorContext),
-
-	read Inspect : typeof(Inspect),
-	read InspectFailure : typeof(InspectFailure),
-	read Finally : typeof(Finally),
-
-	read Match : typeof(Match),
-	read GetStringRepresentation : typeof(GetStringRepresentation),
-}
-
-const Result : ResultLibrary = {
+const Result = table.freeze({
 	Success = Success,
+
 	Failure = Failure,
+	FailureWithTraceback = FailureWithTraceback,
+
 	Try = Try,
+	TryWithTraceback = TryWithTraceback,
+
+	Freeze = Freeze,
 
 	Unwrap = Unwrap,
 	Expect = Expect,
@@ -794,9 +937,8 @@ const Result : ResultLibrary = {
 	Finally = Finally,
 
 	Match = Match,
-	GetStringRepresentation = GetStringRepresentation,
-}
 
-table.freeze(Result)
+	GetStringRepresentation = GetStringRepresentation,
+})
 
 return Result
